@@ -115,6 +115,9 @@ def find_page(ctx, report=False):
 def pick_option(select, opt):
     """依座號選學生（選項文字的空白寫法可能不同）。"""
     seat = re.match(r"\s*(\d+)", opt).group(1)
+    current = select.evaluate("s => s.options[s.selectedIndex] ? s.options[s.selectedIndex].textContent : ''")
+    if re.match(rf"\s*0*{int(seat)}\s*\D", current or ""):
+        return  # 已經是這位學生，重選會讓網頁重新載入
     for o in select.locator("option").all():
         text = o.text_content() or ""
         if re.match(rf"\s*0*{int(seat)}\s*\D", text):
@@ -188,13 +191,29 @@ def main():
             try:
                 page, frame, select = find_page(ctx)
                 pick_option(select, opt)
-                settle(page, 1000)
-                page, frame, select = find_page(ctx)
-                data = frame.evaluate(READ_JS)
+                settle(page, 500)
+                # 網頁有時比機器人慢：等到畫面上真的換成這位學生再讀（最多約 15 秒）
+                data, seen = None, ""
+                for attempt in range(30):
+                    page, frame, select = find_page(ctx)
+                    if frame is not None and attempt in (10, 20):
+                        try:
+                            pick_option(select, opt)  # 等太久：再選一次
+                        except Exception:
+                            pass
+                    if frame is not None:
+                        try:
+                            d = frame.evaluate(READ_JS)
+                        except Exception:
+                            d = None
+                        if d:
+                            seen = d["head"]
+                            if name in re.sub(r"\s+", "", d["head"]):
+                                data = d
+                                break
+                    ctx.pages[-1].wait_for_timeout(500)
                 if not data:
-                    raise ValueError("讀不到「學生評語」")
-                if name not in data["head"].replace(" ", "").replace("　", ""):
-                    raise ValueError(f"畫面上不是 {name}（{data['head']}）")
+                    raise ValueError(f"等了 15 秒，畫面上還不是 {name}（{seen}）")
                 sems = semesters([y for y in data["years"] if keep is None or y in keep])
                 comments = {k: v for k, v in data["found"].items() if k in sems}
                 results.append((seat, name, comments, sems))
