@@ -105,7 +105,22 @@ def semesters(years):
     return [f"{y}{t}" for y in years for t in ("上", "下")]
 
 
-DEFAULT_YEARS = ["115"]  # 直接按 Enter 時抓的學年
+def default_years(today=None):
+    """直接按 Enter 時抓的學年：上學期參考前一學年（五年級寫六上時抓 114），
+    下學期（2/11 起）參考這學年的上學期。"""
+    import datetime as _dt
+    d = today or _dt.date.today()
+    roc = d.year - 1911
+    if d.month >= 8:
+        school_year, sem = roc, 1
+    elif d.month == 1 or (d.month == 2 and d.day < 11):
+        school_year, sem = roc - 1, 1
+    else:
+        school_year, sem = roc - 1, 2
+    return [str(school_year - 1 if sem == 1 else school_year)]
+
+
+DEFAULT_YEARS = default_years()
 
 
 def ask_years():
