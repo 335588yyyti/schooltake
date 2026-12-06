@@ -106,6 +106,8 @@ def find_teacher_excel():
 
 def read_source(wb, spec):
     """依 grades_map.json 的設定讀出 {座號: (姓名, {(定期, 項目): 值})}。"""
+    if spec["sheet"] not in wb.sheetnames:
+        raise ValueError(f"Excel 裡還沒有「{spec['sheet']}」工作表")
     ws = wb[spec["sheet"]]
     rows = [list(r) for r in ws.iter_rows(values_only=True)]
     hr = next((i for i, r in enumerate(rows) if "座號" in [str(c).strip() if c else "" for c in r]), None)
@@ -135,7 +137,7 @@ def read_source(wb, spec):
 
 # ---------- 產生匯入檔 ----------
 
-def build(template, excel, mapping):
+def build(template, excel, mapping, blank_ok=()):
     import openpyxl
     import xlrd
     from xlutils.copy import copy as xl_copy
@@ -173,6 +175,9 @@ def build(template, excel, mapping):
                 continue
             for key, v in values.items():
                 label = f"{key[0]}{key[1]}"
+                if str(v).strip() in blank_ok:
+                    issues.setdefault(f"{label} 留白（{str(v).strip()}）", []).append(seat)
+                    continue
                 if v is None or str(v).strip() == "":
                     issues.setdefault(f"{label} 空白", []).append(seat)
                     continue
@@ -197,8 +202,9 @@ def build(template, excel, mapping):
 
 
 def main():
-    mapping = json.loads(MAP_FILE.read_text(encoding="utf-8"))
-    mapping = {k: v for k, v in mapping.items() if not k.startswith("_")}
+    raw_map = json.loads(MAP_FILE.read_text(encoding="utf-8"))
+    blank_ok = tuple(raw_map.get("_留白的值", []))
+    mapping = {k: v for k, v in raw_map.items() if not k.startswith("_")}
 
     template = find_template()
     if not template:
@@ -220,11 +226,12 @@ def main():
     SETTINGS.write_text(json.dumps({"excel": str(excel)}, ensure_ascii=False), encoding="utf-8")
     print(f"成績 Excel：{excel}（要換檔案：執行 python grades.py --choose）\n")
 
-    target, report = build(template, excel, mapping)
+    target, report = build(template, excel, mapping, blank_ok)
     for subject, summary, issues in report:
         print(f"【{subject}】{summary}")
         for what, who in issues:
-            print(f"   ⚠ {what}：{'、'.join(who)}")
+            mark = "ℹ" if "留白" in what else "⚠"
+            print(f"   {mark} {what}：{'、'.join(who)}")
     print(f"\n匯入檔已產生：{target}")
     print("回到校務系統「成績管理 → 匯入」，選這個檔案。匯入後請到各科「定期一／定期二」頁面檢查，再自行儲存。")
 
