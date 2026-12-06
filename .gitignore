@@ -9,3 +9,7 @@ remaining.csv
 remaining-working.csv
 __pycache__/
 grades_settings.json
+歷年評語.xlsx
+歷年評語.csv
+評語匯入_*.xls
+成績匯入_*.xls
