@@ -17,7 +17,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 import autofill
-from autofill import HERE, STUDENT_OPTION, all_frames, auto_login, open_browser, option_texts, settle, wait_enter
+from autofill import HERE, all_frames, auto_login, open_browser, option_texts, settle, wait_enter
 
 READ_JS = r"""
 () => {
@@ -39,18 +39,50 @@ READ_JS = r"""
 """
 
 
-def find_page(ctx):
-    """找出有學生下拉選單、又有「學生評語」那一列的框架。"""
+PAGE_JS = r"""
+() => {
+  const flat = (document.body ? document.body.innerText : '').replace(/\s+/g, '');
+  const sels = [...document.querySelectorAll('select')].map((s, i) => ({
+    i, opts: [...s.options].map(o => o.textContent.replace(/[\s\u00a0\u3000]+/g, ' ').trim())
+  }));
+  return { hasLabel: flat.includes('學生評語'), sels };
+}
+"""
+SEAT_OPT = re.compile(r"^\s*\d{1,2}\s*\D")  # 「01 龔品勳」或「01龔品勳」
+
+
+def find_page(ctx, report=False):
+    """找出有學生下拉選單、又有「學生評語」那一列的框架。report=True 時印出各框架的狀況。"""
+    lines = []
     for pg, fr in all_frames(ctx):
         try:
-            if not fr.get_by_text("學生評語", exact=True).count():
-                continue
-            for sel in fr.locator("select").all():
-                if sum(bool(STUDENT_OPTION.match(o)) for o in option_texts(sel)) >= 2:
-                    return pg, fr, sel
-        except Exception:
+            info = fr.evaluate(PAGE_JS)
+        except Exception as e:
+            lines.append(f"  {fr.url[:80]}：讀取失敗 {str(e).splitlines()[0][:60]}")
             continue
+        good = [s for s in info["sels"] if sum(bool(SEAT_OPT.match(o)) for o in s["opts"]) >= 2]
+        if report:
+            mask = lambda t: re.sub(r"[\u4e00-\u9fff]", "○", t)
+            firsts = [mask(" / ".join(s["opts"][:3]))[:40] for s in info["sels"][:3]]
+            lines.append(f"  {fr.url[:80]}\n     學生評語：{'有' if info['hasLabel'] else '沒有'}｜下拉選單 {len(info['sels'])} 個 {firsts}")
+        if info["hasLabel"] and good:
+            return pg, fr, fr.locator("select").nth(good[0]["i"])
+    if report:
+        print("\n--- 診斷資訊（請截圖給 Claude）---")
+        print("\n".join(lines) or "  （沒有任何頁面）")
+        print("---------------------------------\n")
     return None, None, None
+
+
+def pick_option(select, opt):
+    """依座號選學生（選項文字的空白寫法可能不同）。"""
+    seat = re.match(r"\s*(\d+)", opt).group(1)
+    for o in select.locator("option").all():
+        text = o.text_content() or ""
+        if re.match(rf"\s*0*{int(seat)}\s*\D", text):
+            select.select_option(value=o.get_attribute("value"))
+            return
+    raise ValueError("下拉選單裡找不到這位學生")
 
 
 def semesters(years):
@@ -72,19 +104,24 @@ def main():
             return
         page, frame, select = find_page(ctx)
         while frame is None:
+            page, frame, select = find_page(ctx, report=True)
+            if frame is not None:
+                break
             if wait_enter("找不到「獎懲出缺補登」的學生頁面。請確認畫面後再按 Enter，輸入 q 離開… ") == "q":
                 ctx.close()
                 return
             page, frame, select = find_page(ctx)
 
-        options = [o for o in option_texts(select) if STUDENT_OPTION.match(o)]
+        options = [re.sub(r"[\s\u00a0\u3000]+", " ", o).strip() for o in option_texts(select)]
+        options = [o for o in options if SEAT_OPT.match(o)]
         print(f"找到 {len(options)} 位學生，開始讀取（只讀不改）…\n")
         for opt in options:
             seat = int(re.match(r"\s*(\d+)", opt).group(1))
             name = re.sub(r"^\s*\d+\s*", "", opt).strip()
+            name = re.sub(r"\s+", "", name)
             try:
                 page, frame, select = find_page(ctx)
-                select.select_option(label=next(o for o in select.locator("option").all_inner_texts() if o.strip() == opt.strip()))
+                pick_option(select, opt)
                 settle(page, 1000)
                 page, frame, select = find_page(ctx)
                 data = frame.evaluate(READ_JS)
