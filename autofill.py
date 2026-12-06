@@ -621,6 +621,32 @@ def cmd_inspect(cfg):
         ctx.close()
 
 
+def download_dirs():
+    """「下載」資料夾可能被移到別的磁碟（例如 D:\\使用者\\Downloads），從 Windows 設定讀實際位置。"""
+    dirs = []
+    if sys.platform == "win32":
+        try:
+            import os
+            import winreg
+            key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                for name in ("{374DE290-123F-4565-9164-39C4925E467B}", "Desktop"):
+                    try:
+                        dirs.append(Path(os.path.expandvars(winreg.QueryValueEx(k, name)[0])))
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+    dirs += [Path.home() / "Downloads", Path.home() / "Desktop", HERE.parent]
+    seen, out = set(), []
+    for d in dirs:
+        r = str(d.resolve()) if d.exists() else ""
+        if r and r not in seen:
+            seen.add(r)
+            out.append(d)
+    return out
+
+
 def find_upload_file():
     """接著傳上次剩下的，或找最新的 records.csv（資料夾裡或「下載」資料夾）。"""
     if REMAINING.exists():
@@ -629,15 +655,19 @@ def find_upload_file():
             ans = wait_enter(f"上次還有 {len(left)} 筆沒傳完（remaining.csv）。Enter=接著傳這些，n=改用新下載的 records.csv：")
             if ans != "n":
                 return REMAINING
-    cands = [HERE / "records.csv"] + sorted((Path.home() / "Downloads").glob("records*.csv"))
+    dirs = download_dirs()
+    cands = [HERE / "records.csv"] + [c for d in dirs for c in d.glob("records*.csv")]
     cands = [c for c in cands if c.exists()]
     if not cands:
-        sys.exit("找不到 records.csv。請先在紀錄本按「下載 records.csv」。")
+        print("找不到 records.csv。找過這些地方：")
+        for d in [HERE] + dirs:
+            print(f"  {d}")
+        sys.exit("請先在紀錄本按「下載 records.csv」，或把檔案放進這個資料夾（和「上傳.bat」放一起）。")
     newest = max(cands, key=lambda c: c.stat().st_mtime)
     if newest.parent != HERE:
         import shutil
         shutil.copyfile(newest, HERE / "records.csv")
-        print(f"已從「下載」資料夾取得 {newest.name}（{dt.datetime.fromtimestamp(newest.stat().st_mtime):%m/%d %H:%M} 下載）。")
+        print(f"已取得 {newest}（{dt.datetime.fromtimestamp(newest.stat().st_mtime):%m/%d %H:%M} 下載）。")
         newest = HERE / "records.csv"
     return newest
 
