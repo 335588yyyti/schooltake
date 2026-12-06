@@ -24,33 +24,55 @@ READ_JS = r"""
   // 這頁把左邊的標題和右邊可以左右捲動的內容做成不同的表格，所以用「畫面位置」對應：
   // 和「學生評語」同一高度、在它右邊的格子就是各學期評語；看格子落在哪個「XXX 學年」底下、偏左是上、偏右是下。
   const t = el => (el.innerText || '').replace(/\s+/g, '');
+  const rect = el => el.getBoundingClientRect();
+  // 評語可能放在文字框（textarea／input）裡，innerText 讀不到，要讀 value
+  const textOf = c => {
+    const boxes = [...c.querySelectorAll('textarea,input[type=text],input:not([type])')];
+    const v = boxes.map(b => b.value || '').join('').trim();
+    return v || (c.innerText || '').trim() || (c.textContent || '').trim();
+  };
   const all = [...document.querySelectorAll('td,th')];
-  const label = all.find(c => t(c) === '學生評語');
+  const label = all.filter(c => t(c) === '學生評語').find(c => rect(c).height > 0);
   if (!label) return null;
-  const L = label.getBoundingClientRect();
+  const L = rect(label);
   const years = [];
   for (const c of all) {
     const m = t(c).match(/^(\d{2,3})學年$/);
     if (!m || years.some(y => y.y === m[1])) continue;
-    const r = c.getBoundingClientRect();
-    years.push({ y: m[1], l: r.left, r: r.right });
+    const r = rect(c);
+    if (r.width > 0) years.push({ y: m[1], l: r.left, r: r.right });
   }
-  const cells = all.filter(c => {
-    if (c === label || c.contains(label) || label.contains(c) || c.querySelector('td,th')) return false;
-    const r = c.getBoundingClientRect(), mid = (r.top + r.bottom) / 2;
-    return r.width > 0 && r.left >= L.right - 2 && mid > L.top && mid < L.bottom;
-  });
+  // 右邊和「學生評語」高度有重疊的格子，依「同一列」分組，取重疊最多的那一列
+  const rows = {};
+  for (const c of all) {
+    if (c === label || c.contains(label) || label.contains(c) || c.querySelector('td,th')) continue;
+    const r = rect(c);
+    if (!(r.width > 0 && r.height > 0 && r.left >= L.right - 2)) continue;
+    const ov = Math.min(r.bottom, L.bottom) - Math.max(r.top, L.top);
+    if (ov <= 2) continue;
+    const key = Math.round(r.top / 4);
+    (rows[key] = rows[key] || { score: 0, cells: [] }).cells.push(c);
+    rows[key].score = Math.max(rows[key].score, ov / Math.max(r.height, L.height));
+  }
+  const best = Object.values(rows).sort((a, b) => b.score - a.score)[0];
+  const cells = best ? best.cells : [];
   const found = {};
   for (const c of cells) {
-    const r = c.getBoundingClientRect(), x = (r.left + r.right) / 2;
+    const r = rect(c), x = (r.left + r.right) / 2;
     const y = years.find(y => x >= y.l && x <= y.r);
     if (!y) continue;
     const sem = y.y + (x < (y.l + y.r) / 2 ? '上' : '下');
-    const text = (c.innerText || '').trim();
+    const text = textOf(c);
     if (text && !found[sem]) found[sem] = text;
   }
   const head = (all.find(c => /\d{2}號/.test(t(c)) && t(c).length < 30) || {}).innerText || '';
-  return { years: years.map(y => y.y), found, head: head.trim() };
+  const debug = {
+    label: [Math.round(L.left), Math.round(L.top), Math.round(L.right), Math.round(L.bottom)],
+    cells: cells.length,
+    sample: cells.slice(0, 3).map(c => { const r = rect(c); return `${c.tagName}@${Math.round(r.left)},${Math.round(r.top)} 字數${textOf(c).length} 框${c.querySelectorAll('textarea,input').length}`; }),
+    years: years.slice(0, 2).map(y => `${y.y}:${Math.round(y.l)}-${Math.round(y.r)}`),
+  };
+  return { years: years.map(y => y.y), found, head: head.trim(), debug };
 }
 """
 
@@ -179,7 +201,7 @@ def main():
                 latest = [s for s in sems if comments.get(s)]
                 print(f"{seat:02d} {name}：{len(comments)} 學期有評語" + (f"（最近：{latest[-1]}）" if latest else ""))
                 if not comments:
-                    print(f"     （診斷：畫面上的學年 {data['years']}，有內容的格子 {sorted(data['found'])}）")
+                    print(f"     （診斷：學年 {data['years']}，有內容的格子 {sorted(data['found'])}，{data.get('debug')}）")
             except Exception as e:
                 print(f"{seat:02d} {name}：沒有讀到（{str(e).splitlines()[0]}）")
                 results.append((seat, name, {}, []))
