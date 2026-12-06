@@ -8,3 +8,4 @@ logs/
 remaining.csv
 remaining-working.csv
 __pycache__/
+grades_settings.json
