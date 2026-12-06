@@ -376,7 +376,11 @@ def cmd_fill(cfg, csv_path, auto_submit):
             if auto_submit:
                 ans = ""
             else:
-                ans = wait_enter(f"{tag} 已填好，請在瀏覽器檢查。Enter=按「{cfg['submit_text']}」，s=跳過，q=結束：")
+                ans = wait_enter(f"{tag} 已填好，請在瀏覽器檢查。Enter=按「{cfg['submit_text']}」，a=剩下全自動，s=跳過，q=結束：")
+                if ans == "a":  # 檢查過幾筆、放心之後，剩下的不再逐筆確認
+                    auto_submit = True
+                    ans = ""
+                    print("之後的每一筆都會自動存檔。")
             if ans == "q":
                 log.writerow([n, seat, "未送出", "使用者結束"])
                 break
