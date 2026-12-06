@@ -21,20 +21,36 @@ from autofill import HERE, all_frames, auto_login, open_browser, option_texts, s
 
 READ_JS = r"""
 () => {
+  // 這頁把左邊的標題和右邊可以左右捲動的內容做成不同的表格，所以用「畫面位置」對應：
+  // 和「學生評語」同一高度、在它右邊的格子就是各學期評語；看格子落在哪個「XXX 學年」底下、偏左是上、偏右是下。
   const t = el => (el.innerText || '').replace(/\s+/g, '');
-  const cells = [...document.querySelectorAll('td,th')];
-  const label = cells.find(c => t(c) === '學生評語');
+  const all = [...document.querySelectorAll('td,th')];
+  const label = all.find(c => t(c) === '學生評語');
   if (!label) return null;
-  const tr = label.parentElement;
-  const kids = [...tr.children];
-  const after = kids.slice(kids.indexOf(label) + 1).map(c => (c.innerText || '').trim());
+  const L = label.getBoundingClientRect();
   const years = [];
-  for (const c of cells) {
+  for (const c of all) {
     const m = t(c).match(/^(\d{2,3})學年$/);
-    if (m && !years.includes(m[1])) years.push(m[1]);
+    if (!m || years.some(y => y.y === m[1])) continue;
+    const r = c.getBoundingClientRect();
+    years.push({ y: m[1], l: r.left, r: r.right });
   }
-  const head = (cells.find(c => /\d{2}號/.test(t(c)) && t(c).length < 30) || {}).innerText || '';
-  return { years, after, head: head.trim() };
+  const cells = all.filter(c => {
+    if (c === label || c.contains(label) || label.contains(c) || c.querySelector('td,th')) return false;
+    const r = c.getBoundingClientRect(), mid = (r.top + r.bottom) / 2;
+    return r.width > 0 && r.left >= L.right - 2 && mid > L.top && mid < L.bottom;
+  });
+  const found = {};
+  for (const c of cells) {
+    const r = c.getBoundingClientRect(), x = (r.left + r.right) / 2;
+    const y = years.find(y => x >= y.l && x <= y.r);
+    if (!y) continue;
+    const sem = y.y + (x < (y.l + y.r) / 2 ? '上' : '下');
+    const text = (c.innerText || '').trim();
+    if (text && !found[sem]) found[sem] = text;
+  }
+  const head = (all.find(c => /\d{2}號/.test(t(c)) && t(c).length < 30) || {}).innerText || '';
+  return { years: years.map(y => y.y), found, head: head.trim() };
 }
 """
 
@@ -89,8 +105,21 @@ def semesters(years):
     return [f"{y}{t}" for y in years for t in ("上", "下")]
 
 
+DEFAULT_YEARS = ["115"]  # 直接按 Enter 時抓的學年
+
+
+def ask_years():
+    ans = wait_enter(f"要抓哪幾個學年的評語？例如 115 或 114,115（直接按 Enter＝{','.join(DEFAULT_YEARS)}，輸入 all＝全部）：")
+    if ans == "all":
+        return None
+    years = re.findall(r"\d{2,3}", ans)
+    return years or DEFAULT_YEARS
+
+
 def main():
     out_x, out_c = HERE / "歷年評語.xlsx", HERE / "歷年評語.csv"
+    keep = ask_years()
+    print("只抓 " + "、".join(f"{y} 學年" for y in keep) + " 上下學期的評語。\n" if keep else "抓全部學年的評語。\n")
     results = []  # (座號, 姓名, {學期: 評語})
     with sync_playwright() as p:
         ctx, page = open_browser(p)
@@ -129,9 +158,8 @@ def main():
                     raise ValueError("讀不到「學生評語」")
                 if name not in data["head"].replace(" ", "").replace("　", ""):
                     raise ValueError(f"畫面上不是 {name}（{data['head']}）")
-                sems = semesters(data["years"])
-                texts = data["after"]
-                comments = {s: t for s, t in zip(sems, texts) if t}
+                sems = semesters([y for y in data["years"] if keep is None or y in keep])
+                comments = {k: v for k, v in data["found"].items() if k in sems}
                 results.append((seat, name, comments, sems))
                 latest = [s for s in sems if comments.get(s)]
                 print(f"{seat:02d} {name}：{len(comments)} 學期有評語" + (f"（最近：{latest[-1]}）" if latest else ""))
