@@ -5,3 +5,6 @@ config.json
 fields.txt
 browser-profile/
 logs/
+remaining.csv
+remaining-working.csv
+__pycache__/

@@ -1,15 +1,22 @@
 """新北市校務系統 — 親師訪談紀錄自動填報機器人
 
-用法：
+用法（最簡單：雙擊「上傳.bat」）：
+  python autofill.py upload                     # 自動找上傳檔（或接著傳上次剩下的），再開始填
   python autofill.py fill records.csv           # 逐筆填入，每筆停下來讓你檢查，按 Enter 才儲存
   python autofill.py fill records.csv --slow    # 慢速模式：看得到滑鼠移動、逐字打字
+  python autofill.py setlogin                   # 設定自動登入（帳密存在 Windows 認證管理員）
+  python autofill.py clearlogin                 # 刪除自動登入的帳密
   python autofill.py inspect                    # 列出目前畫面上的欄位（欄位對不上時用）
 
 流程：機器人開瀏覽器 → 你自己登入，點進任一位學生的「輔導資料」頁（有上一位／下一位那頁）
 → 回黑色視窗按 Enter → 機器人用座號下拉選單切換學生、核對姓名、按「新增紀錄」、填表。
 
 這個系統登入後網址列不會變，功能頁是嵌在頁面裡的，所以機器人是在「目前畫面」上找欄位，
-而不是用網址開頁。帳號密碼不會被讀取或儲存；登入狀態存在本機 browser-profile/。
+而不是用網址開頁。登入狀態存在本機 browser-profile/；若有用 setlogin，帳密只存在
+這台電腦的 Windows 認證管理員，不會寫進任何檔案。
+
+每次執行完會產生 remaining.csv（還沒存進系統的那幾筆），下次可以只傳這些。
+存檔前會先看系統裡是否已經有同一筆，避免重複上傳。
 """
 
 import argparse
@@ -23,6 +30,9 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
+REMAINING = HERE / "remaining.csv"
+KEYRING_SERVICE = "ntpc-esa-autofill"
+DONE_STATES = {"已儲存", "手動儲存", "已存在"}
 PROFILE_DIR = HERE / "browser-profile"
 LOG_DIR = HERE / "logs"
 SLOW = False  # --slow：放慢動作並顯示滑鼠游標，方便看機器人在做什麼
@@ -78,6 +88,121 @@ def open_browser(p):
         ctx.add_init_script(CURSOR_JS)
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     return ctx, page
+
+
+# ---------- 自動登入 ----------
+
+def _keyring():
+    try:
+        import keyring
+        return keyring
+    except ImportError:
+        return None
+
+
+def cmd_setlogin():
+    import getpass
+    kr = _keyring()
+    if kr is None:
+        sys.exit("缺少 keyring 元件，請先執行：pip install -r requirements.txt")
+    account = input("校務系統帳號：").strip()
+    password = getpass.getpass("密碼（輸入時畫面不會顯示）：")
+    if not account or not password:
+        sys.exit("帳號或密碼是空的，沒有儲存。")
+    kr.set_password(KEYRING_SERVICE, "account", account)
+    kr.set_password(KEYRING_SERVICE, account, password)
+    print("已存到這台電腦的 Windows 認證管理員。之後上傳會自動登入。")
+    print("要刪除時執行：python autofill.py clearlogin")
+
+
+def cmd_clearlogin():
+    kr = _keyring()
+    if kr is None:
+        sys.exit("缺少 keyring 元件。")
+    account = kr.get_password(KEYRING_SERVICE, "account")
+    for key in filter(None, [account, "account"]):
+        try:
+            kr.delete_password(KEYRING_SERVICE, key)
+        except Exception:
+            pass
+    print("已刪除自動登入的帳密。")
+
+
+def auto_login(page):
+    """有存帳密時自動登入；失敗或遇到驗證碼就交給使用者手動。回傳是否成功。"""
+    kr = _keyring()
+    account = kr.get_password(KEYRING_SERVICE, "account") if kr else None
+    password = kr.get_password(KEYRING_SERVICE, account) if account else None
+    if not password:
+        return False
+    try:
+        box = page.get_by_placeholder("請輸入帳號").first
+        box.wait_for(timeout=8000)
+    except Exception:
+        return False  # 沒看到登入框：可能已經是登入狀態
+    try:
+        box.fill(account)
+        page.get_by_text("繼續", exact=True).first.click(timeout=5000)
+        pw = page.locator("input[type=password]").first
+        pw.wait_for(timeout=10000)
+        if page.get_by_text(re.compile("驗證碼")).count():
+            print("登入頁需要驗證碼，請在瀏覽器手動完成登入。")
+            pw.fill(password)
+            return False
+        pw.fill(password)
+        pw.press("Enter")
+        pw.wait_for(state="hidden", timeout=15000)
+        settle(page)
+        print("已自動登入。")
+        return True
+    except Exception:
+        print("自動登入沒有成功，請在瀏覽器手動登入。")
+        return False
+
+
+# ---------- 防止重複 ----------
+
+def _norm(text):
+    return re.sub(r"\s+", "", text or "")
+
+
+def date_variants(roc):
+    m = re.match(r"^\s*(\d{2,3})[-/.](\d{1,2})[-/.](\d{1,2})\s*$", roc or "")
+    if not m:
+        return []
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    out = []
+    for yy in (str(y), str(y + 1911)):
+        for sep in ("-", "/", "."):
+            out.append(f"{yy}{sep}{mo:02d}{sep}{d:02d}")
+            out.append(f"{yy}{sep}{mo}{sep}{d}")
+    return out
+
+
+def existing_match(frame, row, cfg):
+    """看學生頁上已有的紀錄：內容相同回傳 'same'，只有同一天回傳 'date'，否則 None。"""
+    try:
+        body = _norm(frame.locator("body").inner_text(timeout=5000))
+    except Exception:
+        return None
+    snippet = _norm(row.get(cfg.get("dup_text_column", "聯絡事項")) or "")[:15]
+    if len(snippet) >= 8 and snippet in body:
+        return "same"
+    if any(v in body for v in date_variants(row.get(cfg.get("date_column", "訪談日期")))):
+        return "date"
+    return None
+
+
+def write_remaining(records, done_rows):
+    left = [r for n, r in enumerate(records, start=2) if n not in done_rows]
+    if not left:
+        REMAINING.unlink(missing_ok=True)
+        return 0
+    with open(REMAINING, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=list(records[0].keys()))
+        w.writeheader()
+        w.writerows(left)
+    return len(left)
 
 
 def wait_enter(msg):
@@ -338,7 +463,8 @@ def cmd_fill(cfg, csv_path, auto_submit):
         log.writerow(["列", "座號", "結果", "訊息"])
         ctx, page = open_browser(p)
         page.goto(cfg["login_url"])
-        print("1. 在跳出的瀏覽器登入（帳號密碼請自己輸入）。")
+        if not auto_login(page):
+            print("1. 在跳出的瀏覽器登入。")
         print("2. 點進任一位學生的「輔導資料」頁（上方有 上一位／座號選單／下一位）。")
         if wait_enter("3. 好了之後回到這裡按 Enter（輸入 q 離開）… ") == "q":
             ctx.close()
@@ -356,71 +482,102 @@ def cmd_fill(cfg, csv_path, auto_submit):
         how = "座號選單" if select is not None else "上一位／下一位按鈕"
         print(f"找到學生頁（用{how}切換學生），共 {len(records)} 筆要填。\n")
 
-        for n, row in enumerate(records, start=2):  # 第 1 列是標題
-            seat = (row.get(seat_col) or "").strip()
-            name = (row.get(name_col) or "").strip() if name_col else ""
-            tag = f"[第 {n} 列 {seat}號 {name}]"
+        done_rows = set()
+        try:
+            run_rows(ctx, cfg, records, auto_submit, log, logf, done_rows, seat_col, name_col)
+        finally:
+            left = write_remaining(records, done_rows)
             try:
-                if not seat.isdigit():
-                    raise StopRow("座號不是數字")
-                # 每筆重新找一次：存檔後頁面可能重新載入
-                page, frame, select = find_student_frame(ctx)
-                if frame is None:
-                    raise StopRow("畫面上找不到座號選單（是否被登出或跳離學生頁？）")
-                go_to_student(page, frame, select, seat, name)
-                frame.get_by_text(cfg["add_button_text"]).first.click(timeout=10000)
-                scope = dialog_scope(frame, cfg["dialog_title"])
-                scope.get_by_text(cfg["dialog_title"]).first.wait_for(timeout=8000)
-                for field in cfg["fields"]:
-                    fill_field(scope, field, (row.get(field["column"]) or "").strip())
-            except Exception as e:
-                msg = str(e).splitlines()[0]
-                print(f"{tag} 沒有填：{msg}")
-                log.writerow([n, seat, "未填", msg])
-                logf.flush()
-                if wait_enter("請在瀏覽器關掉跳出視窗（若有），按 Enter 繼續下一筆，輸入 q 結束… ") == "q":
-                    break
-                continue
+                ctx.close()
+            except Exception:
+                pass
+            print(f"\n這次完成 {len(done_rows)} 筆，紀錄檔：{log_path}")
+            if left:
+                print(f"還有 {left} 筆沒有存進系統，已存成 remaining.csv，下次雙擊「上傳.bat」可以只傳這些。")
+            else:
+                print("全部都完成了！記得回紀錄本按「把待上傳全部標成已上傳」。")
 
-            if auto_submit:
-                ans = ""
-            else:
-                ans = wait_enter(f"{tag} 已填好，請在瀏覽器檢查。Enter=按「{cfg['submit_text']}」，a=剩下全自動，s=跳過，q=結束：")
-                if ans == "a":  # 檢查過幾筆、放心之後，剩下的不再逐筆確認
-                    auto_submit = True
-                    ans = ""
-                    print("之後的每一筆都會自動存檔。")
-            if ans == "q":
-                log.writerow([n, seat, "未送出", "使用者結束"])
-                break
-            if ans == "s":
-                log.writerow([n, seat, "跳過", "請手動關掉跳出視窗"])
-                wait_enter("請在瀏覽器關掉跳出視窗，再按 Enter 繼續… ")
+
+def run_rows(ctx, cfg, records, auto_submit, log, logf, done_rows, seat_col, name_col):
+    def record(n, seat, state, msg=""):
+        log.writerow([n, seat, state, msg])
+        logf.flush()
+        if state in DONE_STATES:
+            done_rows.add(n)
+
+    for n, row in enumerate(records, start=2):  # 第 1 列是標題
+        seat = (row.get(seat_col) or "").strip()
+        name = (row.get(name_col) or "").strip() if name_col else ""
+        tag = f"[第 {n} 列 {seat}號 {name}]"
+        try:
+            if not seat.isdigit():
+                raise StopRow("座號不是數字")
+            # 每筆重新找一次：存檔後頁面可能重新載入
+            page, frame, select = find_student_frame(ctx)
+            if frame is None:
+                raise StopRow("畫面上找不到座號選單（是否被登出或跳離學生頁？）")
+            go_to_student(page, frame, select, seat, name)
+            dup = existing_match(frame, row, cfg)
+            if dup == "same":
+                print(f"{tag} 系統裡已經有這筆，跳過不重複存。")
+                record(n, seat, "已存在", "內容相同")
                 continue
+            if dup == "date":
+                ans = wait_enter(f"{tag} 系統裡已經有 {row.get(cfg.get('date_column', '訪談日期'))} 的紀錄，請在瀏覽器看是不是同一筆。Enter=仍要新增，s=跳過：")
+                if ans == "s":
+                    record(n, seat, "已存在", "使用者確認同一天已有")
+                    continue
+                if ans == "q":
+                    break
+            frame.get_by_text(cfg["add_button_text"]).first.click(timeout=10000)
+            scope = dialog_scope(frame, cfg["dialog_title"])
+            scope.get_by_text(cfg["dialog_title"]).first.wait_for(timeout=8000)
+            for field in cfg["fields"]:
+                fill_field(scope, field, (row.get(field["column"]) or "").strip())
+        except Exception as e:
+            msg = str(e).splitlines()[0]
+            print(f"{tag} 沒有填：{msg}")
+            record(n, seat, "未填", msg)
+            if wait_enter("請在瀏覽器關掉跳出視窗（若有），按 Enter 繼續下一筆，輸入 q 結束… ") == "q":
+                break
+            continue
+
+        if auto_submit:
+            ans = ""
+        else:
+            ans = wait_enter(f"{tag} 已填好，請在瀏覽器檢查。Enter=按「{cfg['submit_text']}」，a=剩下全自動，s=跳過，q=結束：")
+            if ans == "a":  # 檢查過幾筆、放心之後，剩下的不再逐筆確認
+                auto_submit = True
+                ans = ""
+                print("之後的每一筆都會自動存檔。")
+        if ans == "q":
+            record(n, seat, "未送出", "使用者結束")
+            break
+        if ans == "s":
+            record(n, seat, "跳過", "請手動關掉跳出視窗")
+            wait_enter("請在瀏覽器關掉跳出視窗，再按 Enter 繼續… ")
+            continue
+        try:
+            clicked = click_submit(frame, scope, cfg)
+        except Exception as e:
+            clicked = None
+            print(f"{tag} 按存檔時出錯：{str(e).splitlines()[0]}")
+        if clicked:
+            settle(page, 1500)
             try:
-                clicked = click_submit(frame, scope, cfg)
-            except Exception as e:
-                clicked = None
-                print(f"{tag} 按存檔時出錯：{str(e).splitlines()[0]}")
-            if clicked:
-                settle(page, 1500)
-                try:
-                    # 存檔成功時跳出視窗會關掉；沒關掉就可能沒存到
-                    scope.get_by_text(cfg["dialog_title"]).first.wait_for(state="hidden", timeout=10000)
-                    print(f"{tag} 已按「{clicked}」")
-                    log.writerow([n, seat, "已儲存", clicked])
-                except Exception:
-                    print(f"{tag} 已按「{clicked}」，但視窗沒有關閉，可能沒有存成功。")
-                    log.writerow([n, seat, "請確認", "按了存檔但視窗沒關"])
-                    if wait_enter("請到瀏覽器確認這筆有沒有存到（沒存到就自己按存檔），處理好按 Enter 繼續，q 結束… ") == "q":
-                        break
-            else:
-                print(f"{tag} 找不到儲存按鈕。")
-                wait_enter("請你在瀏覽器自己按儲存，存好後回到這裡按 Enter 繼續下一筆… ")
-                log.writerow([n, seat, "手動儲存", ""])
-            logf.flush()
-        ctx.close()
-    print(f"\n完成，紀錄檔：{log_path}")
+                # 存檔成功時跳出視窗會關掉；沒關掉就可能沒存到
+                scope.get_by_text(cfg["dialog_title"]).first.wait_for(state="hidden", timeout=10000)
+                print(f"{tag} 已按「{clicked}」")
+                record(n, seat, "已儲存", clicked)
+            except Exception:
+                print(f"{tag} 已按「{clicked}」，但視窗沒有關閉，可能沒有存成功。")
+                record(n, seat, "請確認", "按了存檔但視窗沒關")
+                if wait_enter("請到瀏覽器確認這筆有沒有存到（沒存到就自己按存檔），處理好按 Enter 繼續，q 結束… ") == "q":
+                    break
+        else:
+            print(f"{tag} 找不到儲存按鈕。")
+            wait_enter("請你在瀏覽器自己按儲存，存好後回到這裡按 Enter 繼續下一筆… ")
+            record(n, seat, "手動儲存")
 
 
 # ---------- inspect ----------
@@ -464,9 +621,51 @@ def cmd_inspect(cfg):
         ctx.close()
 
 
+def find_upload_file():
+    """接著傳上次剩下的，或找最新的 records.csv（資料夾裡或「下載」資料夾）。"""
+    if REMAINING.exists():
+        left = read_records(REMAINING)
+        if left:
+            ans = wait_enter(f"上次還有 {len(left)} 筆沒傳完（remaining.csv）。Enter=接著傳這些，n=改用新下載的 records.csv：")
+            if ans != "n":
+                return REMAINING
+    cands = [HERE / "records.csv"] + sorted((Path.home() / "Downloads").glob("records*.csv"))
+    cands = [c for c in cands if c.exists()]
+    if not cands:
+        sys.exit("找不到 records.csv。請先在紀錄本按「下載 records.csv」。")
+    newest = max(cands, key=lambda c: c.stat().st_mtime)
+    if newest.parent != HERE:
+        import shutil
+        shutil.copyfile(newest, HERE / "records.csv")
+        print(f"已從「下載」資料夾取得 {newest.name}（{dt.datetime.fromtimestamp(newest.stat().st_mtime):%m/%d %H:%M} 下載）。")
+        newest = HERE / "records.csv"
+    return newest
+
+
+def cmd_upload(cfg, auto_submit):
+    path = find_upload_file()
+    records = read_records(path)
+    print(f"這次要上傳 {len(records)} 筆。")
+    if not auto_submit:
+        ans = wait_enter("Enter=每筆檢查後再存檔，a=全部自動存檔，q=離開：")
+        if ans == "q":
+            return
+        auto_submit = ans == "a"
+    if path == REMAINING:
+        # 先搬開，避免這次跑完時覆蓋掉還在讀的檔案
+        work = HERE / "remaining-working.csv"
+        work.write_bytes(path.read_bytes())
+        try:
+            cmd_fill(cfg, str(work), auto_submit)
+        finally:
+            work.unlink(missing_ok=True)
+        return
+    cmd_fill(cfg, str(path), auto_submit)
+
+
 def main():
     ap = argparse.ArgumentParser(description="新北市校務系統親師訪談紀錄自動填報")
-    ap.add_argument("command", choices=["fill", "inspect"])
+    ap.add_argument("command", choices=["upload", "fill", "inspect", "setlogin", "clearlogin"])
     ap.add_argument("csv", nargs="?", help="fill 用的資料檔")
     ap.add_argument("--config", default=str(HERE / "config.json"))
     ap.add_argument("--auto-submit", action="store_true", help="不逐筆確認，直接儲存")
@@ -475,8 +674,16 @@ def main():
     global SLOW
     SLOW = args.slow
 
+    if args.command == "setlogin":
+        return cmd_setlogin()
+    if args.command == "clearlogin":
+        return cmd_clearlogin()
+    if not Path(args.config).exists() and (HERE / "config.example.json").exists():
+        (HERE / "config.json").write_bytes((HERE / "config.example.json").read_bytes())
     cfg = load_config(args.config)
-    if args.command == "inspect":
+    if args.command == "upload":
+        cmd_upload(cfg, args.auto_submit)
+    elif args.command == "inspect":
         cmd_inspect(cfg)
     else:
         if not args.csv:
