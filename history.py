@@ -178,6 +178,8 @@ def main():
                 results.append((seat, name, comments, sems))
                 latest = [s for s in sems if comments.get(s)]
                 print(f"{seat:02d} {name}：{len(comments)} 學期有評語" + (f"（最近：{latest[-1]}）" if latest else ""))
+                if not comments:
+                    print(f"     （診斷：畫面上的學年 {data['years']}，有內容的格子 {sorted(data['found'])}）")
             except Exception as e:
                 print(f"{seat:02d} {name}：沒有讀到（{str(e).splitlines()[0]}）")
                 results.append((seat, name, {}, []))
