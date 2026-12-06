@@ -152,6 +152,15 @@ def current_seat(frame):
     return int(m.group(1)) if m else None
 
 
+def settle(page, ms=800):
+    """等頁面穩定。學校系統有時會一直有背景連線，等不到「完全閒置」也不要卡住。"""
+    try:
+        page.wait_for_load_state("networkidle", timeout=5000)
+    except Exception:
+        pass
+    page.wait_for_timeout(ms)
+
+
 def step_to_seat(page, frame, seat_n):
     """沒有下拉選單時：一直按「下一位／上一位」直到畫面上是目標座號。"""
     for _ in range(80):
@@ -161,7 +170,7 @@ def step_to_seat(page, frame, seat_n):
         if cur == seat_n:
             return
         frame.get_by_text("下一位" if cur < seat_n else "上一位").first.click()
-        page.wait_for_load_state("networkidle")
+        settle(page, 0)
         for _ in range(40):  # 等座號變了
             page.wait_for_timeout(250)
             if current_seat(frame) != cur:
@@ -193,8 +202,7 @@ def go_to_student(page, frame, select, seat, name):
                 " s.value = o.value; s.dispatchEvent(new Event('change', {bubbles: true})); }",
                 target.strip(),
             )
-        page.wait_for_load_state("networkidle")
-        page.wait_for_timeout(800)
+        settle(page)
     verify_student(frame, seat_n, name)
 
 
@@ -360,7 +368,7 @@ def cmd_fill(cfg, csv_path, auto_submit):
                 if frame is None:
                     raise StopRow("畫面上找不到座號選單（是否被登出或跳離學生頁？）")
                 go_to_student(page, frame, select, seat, name)
-                frame.get_by_text(cfg["add_button_text"]).first.click()
+                frame.get_by_text(cfg["add_button_text"]).first.click(timeout=10000)
                 scope = dialog_scope(frame, cfg["dialog_title"])
                 scope.get_by_text(cfg["dialog_title"]).first.wait_for(timeout=8000)
                 for field in cfg["fields"]:
@@ -369,6 +377,7 @@ def cmd_fill(cfg, csv_path, auto_submit):
                 msg = str(e).splitlines()[0]
                 print(f"{tag} 沒有填：{msg}")
                 log.writerow([n, seat, "未填", msg])
+                logf.flush()
                 if wait_enter("請在瀏覽器關掉跳出視窗（若有），按 Enter 繼續下一筆，輸入 q 結束… ") == "q":
                     break
                 continue
@@ -388,16 +397,28 @@ def cmd_fill(cfg, csv_path, auto_submit):
                 log.writerow([n, seat, "跳過", "請手動關掉跳出視窗"])
                 wait_enter("請在瀏覽器關掉跳出視窗，再按 Enter 繼續… ")
                 continue
-            clicked = click_submit(frame, scope, cfg)
+            try:
+                clicked = click_submit(frame, scope, cfg)
+            except Exception as e:
+                clicked = None
+                print(f"{tag} 按存檔時出錯：{str(e).splitlines()[0]}")
             if clicked:
-                page.wait_for_load_state("networkidle")
-                page.wait_for_timeout(1500)
-                print(f"{tag} 已按「{clicked}」")
-                log.writerow([n, seat, "已儲存", clicked])
+                settle(page, 1500)
+                try:
+                    # 存檔成功時跳出視窗會關掉；沒關掉就可能沒存到
+                    scope.get_by_text(cfg["dialog_title"]).first.wait_for(state="hidden", timeout=10000)
+                    print(f"{tag} 已按「{clicked}」")
+                    log.writerow([n, seat, "已儲存", clicked])
+                except Exception:
+                    print(f"{tag} 已按「{clicked}」，但視窗沒有關閉，可能沒有存成功。")
+                    log.writerow([n, seat, "請確認", "按了存檔但視窗沒關"])
+                    if wait_enter("請到瀏覽器確認這筆有沒有存到（沒存到就自己按存檔），處理好按 Enter 繼續，q 結束… ") == "q":
+                        break
             else:
                 print(f"{tag} 找不到儲存按鈕。")
                 wait_enter("請你在瀏覽器自己按儲存，存好後回到這裡按 Enter 繼續下一筆… ")
                 log.writerow([n, seat, "手動儲存", ""])
+            logf.flush()
         ctx.close()
     print(f"\n完成，紀錄檔：{log_path}")
 
